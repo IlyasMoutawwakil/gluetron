@@ -117,18 +117,13 @@ def triton_loop(A, B, pid_m, pid_n, M, N, K, BM: tl.constexpr, BN: tl.constexpr,
 
 
 @triton.jit
-def _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM: tl.constexpr, BN: tl.constexpr):
+def triton_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
     rows = pid_m * BM + tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
     result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
     tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
-
-
-@triton.jit
-def triton_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
-    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-    acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
-    _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM, BN)
 
 
 def supports_two_cta(target):
@@ -143,7 +138,10 @@ def supports_two_cta(target):
 def gluetron_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
     pid_m, pid_n = tl.program_id(0), tl.program_id(1)
     acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
-    _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM, BN)
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
+    tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
 
 
 def cold_times(launches, repeats=41):
