@@ -140,7 +140,7 @@ def supports_two_cta(target):
     when=supports_two_cta,
     linked_options={"num_ctas": 2},
 )
-def mixed_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+def gluetron_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
     pid_m, pid_n = tl.program_id(0), tl.program_id(1)
     acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
     _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM, BN)
@@ -186,7 +186,7 @@ def run_case(m, n, k, use_two_cta, bench, dump_ptx):
     implementations = [("Triton", triton_gemm, {})]
     if use_two_cta:
         implementations.append(("Gluon", gluon_gemm, {"num_ctas": 2}))
-    implementations.append(("Gluetron" if use_two_cta else "Gluetron (Triton fallback)", mixed_gemm, {}))
+    implementations.append(("Gluetron" if use_two_cta else "Gluetron (Triton fallback)", gluetron_gemm, {}))
 
     launches = {}
     print(f"\n{torch.cuda.get_device_name()} | {m}×{n}×{k} BF16 GEMM + bias", flush=True)
