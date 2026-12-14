@@ -172,43 +172,38 @@ def gluetron_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK
     tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
 
 
-def main():
-    # BF16 GEMM with a row tail and a column tail.
-    m, n, k = 769, 1025, 512
-    triton_target = triton.runtime.driver.active.get_current_target()
-    use_two_cta = supports_two_cta(triton_target)
-    bm, bn, bk = (256, 128, 64) if use_two_cta else (64, 64, 64)
-    stages = 3
-    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
+# BF16 GEMM with a row tail and a column tail.
+m, n, k = 769, 1025, 512
+triton_target = triton.runtime.driver.active.get_current_target()
+use_two_cta = supports_two_cta(triton_target)
+bm, bn, bk = (256, 128, 64) if use_two_cta else (64, 64, 64)
+stages = 3
+grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
 
-    torch.manual_seed(0)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    device, dtype = "cuda", torch.bfloat16
-    a = torch.randint(-8, 9, (m, k), device=device).to(dtype) / 16
-    b = torch.randint(-8, 9, (n, k), device=device).to(dtype) / 16
-    bias = torch.randint(-8, 9, (n,), device=device).to(dtype) / 16
-    expected = (a.float() @ b.float().T + bias.float()).to(dtype)
-    shape = (m, n, k, bm, bn, bk, stages)
+torch.manual_seed(0)
+torch.backends.cuda.matmul.allow_tf32 = False
+device, dtype = "cuda", torch.bfloat16
+a = torch.randint(-8, 9, (m, k), device=device).to(dtype) / 16
+b = torch.randint(-8, 9, (n, k), device=device).to(dtype) / 16
+bias = torch.randint(-8, 9, (n,), device=device).to(dtype) / 16
+expected = (a.float() @ b.float().T + bias.float()).to(dtype)
+shape = (m, n, k, bm, bn, bk, stages)
 
-    triton_out = torch.empty_like(expected)
-    triton_gemm[grid](a, b, bias, triton_out, *shape, num_warps=4)
-    torch.testing.assert_close(triton_out, expected, rtol=0, atol=0)
+triton_out = torch.empty_like(expected)
+triton_gemm[grid](a, b, bias, triton_out, *shape, num_warps=4)
+torch.testing.assert_close(triton_out, expected, rtol=0, atol=0)
 
-    if use_two_cta:
-        # Device-built TMA maps require temporary global storage.
-        triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device=device, dtype=torch.int8))
-        gluon_out = torch.empty_like(expected)
-        gluon_gemm[grid](a, b, bias, gluon_out, *shape, num_ctas=2, num_warps=4)
-        torch.testing.assert_close(gluon_out, expected, rtol=0, atol=0)
+if use_two_cta:
+    # Device-built TMA maps require temporary global storage.
+    triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device=device, dtype=torch.int8))
+    gluon_out = torch.empty_like(expected)
+    gluon_gemm[grid](a, b, bias, gluon_out, *shape, num_ctas=2, num_warps=4)
+    torch.testing.assert_close(gluon_out, expected, rtol=0, atol=0)
 
-    gluetron_out = torch.empty_like(expected)
-    gluetron_gemm[grid](a, b, bias, gluetron_out, *shape, num_warps=4)
-    torch.testing.assert_close(gluetron_out, expected, rtol=0, atol=0)
-    print("Triton, Gluon, and Gluetron match PyTorch" if use_two_cta else "Triton and its fallback match PyTorch")
-
-
-if __name__ == "__main__":
-    main()
+gluetron_out = torch.empty_like(expected)
+gluetron_gemm[grid](a, b, bias, gluetron_out, *shape, num_warps=4)
+torch.testing.assert_close(gluetron_out, expected, rtol=0, atol=0)
+print("Triton, Gluon, and Gluetron match PyTorch" if use_two_cta else "Triton and its fallback match PyTorch")
 ```
 
 ### TTGIR API
