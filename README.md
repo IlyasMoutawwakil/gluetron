@@ -17,9 +17,27 @@ Install from GitHub with the upstream Triton wheel:
 pip install 'gluetron[triton] @ git+https://github.com/IlyasMoutawwakil/gluetron.git'
 ```
 
-From a checkout, use `pip install '.[triton]'`.
-`python examples/compile_tile.py` links a Gluon vector transform into a
-Triton kernel and compiles it for Hopper without requiring a GPU.
+### Two-CTA GEMM with bias on Blackwell
+
+With a CUDA-enabled PyTorch installation and a B200, run:
+
+```sh
+python -m gluetron.examples.gemm_2cta --dump-ptx gemm.ptx
+```
+
+The [GEMM example](src/gluetron/examples/gemm_2cta.py) keeps tile indexing,
+the bias, and the masked output store in ordinary Triton. The Gluon function
+owns the K loop, where a producer warp uses TMA to fill shared operand rings
+and a consumer warp issues two-CTA tcgen05 MMA into tensor memory. Gluetron
+joins them at the typed call in TTGIR so the result flows into the Triton
+epilogue in the same GPU launch.
+
+The example runs BF16 `A @ B.T + bias` with partial output tiles, checks the
+result against PyTorch, and checks the PTX for `tcgen05.mma.cta_group::2` and
+`setmaxnreg`. Use `--m`, `--n`, and `--k` to choose dimensions.
+
+From a checkout, `python examples/compile_tile.py` is a smaller example that
+compiles for Hopper offline.
 
 The public function takes the canonical TTGIR text emitted by Triton:
 
