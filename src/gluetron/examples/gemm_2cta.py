@@ -1,7 +1,8 @@
-"""Run a Triton GEMM with a two-CTA, warp-specialized Gluon mainloop on B200."""
+"""Compare pure Triton, pure Gluon, and linked GEMM with bias on Blackwell."""
 
 import argparse
 from pathlib import Path
+from statistics import median
 
 import torch
 import triton
@@ -51,7 +52,7 @@ def _load_acc(acc, done):
     return acc.load()
 
 
-@gluon.jit(noinline=True)
+@gluon.jit
 def gluon_loop_cluster(
     A, B, pid_m, pid_n, M, N, K,
     BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, SLOTS: gl.constexpr,
@@ -86,59 +87,162 @@ def gluon_loop_cluster(
     )
 
 
-@triton.jit(noinline=True)
-def loop_stub(A, B, pid_m, pid_n, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
-    # Declares the tile returned by the Gluon mainloop.
-    return tl.full((BM, BN), 0, tl.float32)
+@gluon.jit
+def gluon_gemm(A, B, Bias, C, M, N, K, BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, SLOTS: gl.constexpr):
+    pid_m, pid_n = gl.program_id(0), gl.program_id(1)
+    acc = gluon_loop_cluster(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+
+    # The standalone Gluon kernel spells out the epilogue layouts.
+    layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=((1, 0),))
+    rows = pid_m * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, layout))
+    cols = pid_n * BN + gl.arange(0, BN, layout=gl.SliceLayout(0, layout))
+    bias = gl.load(Bias + cols, cols < N, other=0)
+    result = gl.convert_layout(acc, layout) + bias[None, :]
+    gl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
 
 
-@gluetron.jit(replace={loop_stub: gluon_loop_cluster})
-def biased_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
-    # Ordinary Triton grid mapping, row/column masks, bias, and output store.
-    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-    acc = loop_stub(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+@triton.jit
+def triton_loop(A, B, pid_m, pid_n, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                SLOTS: tl.constexpr):
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for step in tl.range(K // BK, num_stages=SLOTS):
+        k = step * BK + kk
+        a = tl.load(A + rows[:, None] * K + k[None, :], rows[:, None] < M, other=0)
+        b = tl.load(B + cols[None, :] * K + k[:, None], cols[None, :] < N, other=0)
+        acc = tl.dot(a, b, acc)
+    return acc
+
+
+@triton.jit
+def _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM: tl.constexpr, BN: tl.constexpr):
     rows = pid_m * BM + tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
     result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
     tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
 
 
+@triton.jit
+def triton_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM, BN)
+
+
+def supports_two_cta(target):
+    return target.backend == "cuda" and target.arch == 100
+
+
+@gluetron.jit(
+    replace={triton_loop: gluon_loop_cluster},
+    when=supports_two_cta,
+    linked_options={"num_ctas": 2},
+)
+def mixed_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM, BN)
+
+
+def cold_times(launches, repeats=41):
+    # Warm every launch before capturing one graph per implementation.
+    graphs = {}
+    for name, launch in launches.items():
+        launch()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch()
+        graphs[name] = graph
+
+    flush = torch.empty(512 * 1024**2, device="cuda", dtype=torch.int8)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    measurements = {name: ([], []) for name in launches}
+    for _ in range(repeats):
+        for name, launch in launches.items():
+            for samples, run in zip(measurements[name], (launch, graphs[name].replay)):
+                flush.zero_()
+                start.record()
+                run()
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end) * 1000)
+    return {name: (median(eager), median(graph)) for name, (eager, graph) in measurements.items()}
+
+
+def run_case(m, n, k, use_two_cta, bench, dump_ptx):
+    # Match the tile and stage count on B200. Smaller tiles keep the portable
+    # Triton fallback within the shared-memory budget of older NVIDIA GPUs.
+    bm, bn, bk, stages = (256, 128, 64, 3) if use_two_cta else (64, 64, 64, 3)
+    dtype = torch.bfloat16
+    a = torch.randint(-8, 9, (m, k), device="cuda").to(dtype) / 16
+    b = torch.randint(-8, 9, (n, k), device="cuda").to(dtype) / 16
+    bias = torch.randint(-8, 9, (n,), device="cuda").to(dtype) / 16
+    reference = (a.float() @ b.float().T + bias.float()).to(dtype)
+
+    implementations = [("Triton", triton_gemm, {})]
+    if use_two_cta:
+        implementations.append(("Gluon", gluon_gemm, {"num_ctas": 2}))
+    implementations.append(("Gluetron" if use_two_cta else "Gluetron (Triton fallback)", mixed_gemm, {}))
+
+    launches = {}
+    print(f"\n{torch.cuda.get_device_name()} | {m}×{n}×{k} BF16 GEMM + bias", flush=True)
+    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
+    for name, kernel, options in implementations:
+        out = torch.full_like(reference, float("nan"))
+
+        def launch(kernel=kernel, out=out, options=options):
+            return kernel[grid](a, b, bias, out, m, n, k, bm, bn, bk, stages, num_warps=4, **options)
+
+        program = launch()
+        torch.testing.assert_close(out, reference, rtol=0, atol=0, msg=lambda details: f"{name} differs from PyTorch. {details}")
+        ptx = program.asm["ptx"]
+        if use_two_cta and name in ("Gluon", "Gluetron"):
+            assert "tcgen05.mma.cta_group::2" in ptx
+            assert "setmaxnreg" in ptx
+        if not use_two_cta and name.startswith("Gluetron"):
+            assert program.metadata.num_ctas == 1
+        if dump_ptx and name.startswith("Gluetron"):
+            dump_ptx.write_text(ptx)
+        launches[name] = launch
+        print(f"{name:28} bit-exact | {program.n_regs:3} registers | {program.n_spills:3} spills "
+              f"| {program.metadata.shared:7,} B shared/CTA", flush=True)
+
+    if bench:
+        print(f"{'Implementation':28} {'Eager (µs)':>12} {'CUDA graph (µs)':>17}", flush=True)
+        for name, (eager, graph) in cold_times(launches).items():
+            print(f"{name:28} {eager:12.2f} {graph:17.2f}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--m", type=int, default=769)
-    parser.add_argument("--n", type=int, default=1025)
-    parser.add_argument("--k", type=int, default=512)
-    parser.add_argument("--dump-ptx", type=Path)
+    parser.add_argument("--m", type=int)
+    parser.add_argument("--n", type=int)
+    parser.add_argument("--k", type=int)
+    parser.add_argument("--bench", action="store_true", help="measure cold-weight eager and CUDA-graph latency")
+    parser.add_argument("--dump-ptx", type=Path, help="save the Gluetron arm's PTX for the last shape")
     args = parser.parse_args()
-    m, n, k = args.m, args.n, args.k
-    bm, bn, bk, stages = 256, 128, 64, 3
-    if min(m, n, k) <= 0 or k % bk:
+    sizes = (16, 256, 4096) if args.bench else (769,)
+    if args.m is not None:
+        sizes = (args.m,)
+    n = args.n if args.n is not None else (4096 if args.bench else 1025)
+    k = args.k if args.k is not None else (4096 if args.bench else 512)
+    if min(*sizes, n, k) <= 0 or k % 64:
         parser.error("M and N must be positive and K must be a positive multiple of 64")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
-        parser.error("this example requires a datacenter Blackwell GPU such as B200")
+    if not torch.cuda.is_available() or torch.version.cuda is None or torch.cuda.get_device_capability()[0] < 8:
+        parser.error("this BF16 example requires an NVIDIA Ampere or newer GPU")
 
     torch.manual_seed(0)
-    device = torch.device("cuda")
-    dtype = torch.bfloat16
-    a = torch.randint(-8, 9, (m, k), device=device).to(dtype) / 16
-    b = torch.randint(-8, 9, (n, k), device=device).to(dtype) / 16
-    bias = torch.randint(-8, 9, (n,), device=device).to(dtype) / 16
-    out = torch.empty((m, n), device=device, dtype=dtype)
-
-    # Device-built TMA maps require temporary global storage at launch.
-    triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device=device, dtype=torch.int8))
-    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
-    program = biased_gemm[grid](a, b, bias, out, m, n, k, bm, bn, bk, stages, num_ctas=2, num_warps=4)
-    ptx = program.asm["ptx"]
-    assert "tcgen05.mma.cta_group::2" in ptx
-    assert "setmaxnreg" in ptx
-    if args.dump_ptx:
-        args.dump_ptx.write_text(ptx)
-
-    reference = (a.float() @ b.float().T + bias.float()).to(dtype)
-    torch.testing.assert_close(out, reference, rtol=0, atol=0)
-    print(f"{torch.cuda.get_device_name()} | {m}×{n}×{k} BF16 GEMM + bias | bit-exact vs PyTorch")
-    print(f"PTX | two-CTA tcgen05 MMA and warp specialization | {program.metadata.shared:,} B shared memory per CTA")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    use_two_cta = supports_two_cta(triton.runtime.driver.active.get_current_target())
+    if use_two_cta:
+        # Device-built TMA maps require temporary global storage at launch.
+        triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8))
+    for m in sizes:
+        run_case(m, n, k, use_two_cta, args.bench, args.dump_ptx)
 
 
 if __name__ == "__main__":

@@ -17,48 +17,52 @@ Install from GitHub with the upstream Triton wheel:
 pip install 'gluetron[triton] @ git+https://github.com/IlyasMoutawwakil/gluetron.git'
 ```
 
-### Two-CTA GEMM with bias on Blackwell
+### Complete GEMM example
 
-With a CUDA-enabled PyTorch installation and a B200, run:
+Run the three implementations of BF16 `A @ B.T + bias` with CUDA-enabled
+PyTorch and a B200:
 
 ```sh
 python -m gluetron.examples.gemm_2cta --dump-ptx gemm.ptx
+python -m gluetron.examples.gemm_2cta --bench
 ```
 
-The [GEMM example](src/gluetron/examples/gemm_2cta.py) keeps tile indexing,
-the bias, and the masked output store in ordinary Triton. The Gluon function
-owns the K loop, where a producer warp uses TMA to fill shared operand rings
-and a consumer warp issues two-CTA tcgen05 MMA into tensor memory. Gluetron
-joins them at the typed call in TTGIR so the result flows into the Triton
-epilogue in the same GPU launch.
+The [complete source](src/gluetron/examples/gemm_2cta.py) includes all three
+entry points, input creation, launch grids, and a PyTorch reference:
 
-The author declares the replacement and launches with the usual Triton syntax:
+- `triton_gemm` uses `tl.dot` and a Triton bias and store epilogue.
+- `gluon_gemm` uses TMA, a two-CTA warp-specialized Gluon mainloop, and a Gluon epilogue.
+- `mixed_gemm` calls the same Gluon mainloop and reuses the Triton epilogue.
+
+The mix is declared on the Triton entry point:
 
 ```python
-@triton.jit(noinline=True)
-def loop_stub(A, B, pid_m, pid_n, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
-    return tl.full((BM, BN), 0, tl.float32)
-
-@gluetron.jit(replace={loop_stub: gluon_loop_cluster})
-def biased_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+@gluetron.jit(
+    replace={triton_loop: gluon_loop_cluster},
+    when=supports_two_cta,
+    linked_options={"num_ctas": 2},
+)
+def mixed_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
     pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-    acc = loop_stub(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
-    rows = pid_m * BM + tl.arange(0, BM)
-    cols = pid_n * BN + tl.arange(0, BN)
-    result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
-    tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
-
-biased_gemm[grid](a, b, bias, out, m, n, k, 256, 128, 64, 3, num_ctas=2, num_warps=4)
+    acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    _triton_epilogue(Bias, C, acc, pid_m, pid_n, M, N, BM, BN)
 ```
 
-`gluon_loop_cluster` is an ordinary `@gluon.jit` function. The Triton stub
-declares the runtime arguments and result shape. Donor constexprs use names
-from the Triton kernel's constexpr parameters. Gluetron handles compilation
-and bridges the layouts at the return boundary.
+`when` receives the active Triton target. The example selects the Gluon
+mainloop for CUDA `sm_100` (B200). The same `mixed_gemm[grid](...)` launch
+uses the original Triton functions on other supported NVIDIA GPUs.
+`linked_options` supplies launch defaults for the linked variant, and
+explicit launch keywords take precedence. Both functions use their usual
+`@triton.jit` and `@gluon.jit` decorators. Donor constexprs use names from
+the Triton kernel's constexpr parameters.
 
-The example runs BF16 `A @ B.T + bias` with partial output tiles, checks the
-result against PyTorch, and checks the PTX for `tcgen05.mma.cta_group::2` and
-`setmaxnreg`. Use `--m`, `--n`, and `--k` to choose dimensions.
+The default run includes partial output tiles and verifies all outputs bit
+for bit. It also verifies two-CTA MMA and warp specialization in the PTX
+for the Gluon and linked kernels. The benchmark replays all implementations
+in one warmed process and flushes 512 MiB from L2 before every eager or
+CUDA-graph sample. On B200 the three arms use the same 256×128×64 tile and
+three pipeline stages. The default benchmark uses 16, 256, and 4096 tokens
+with N=K=4096. Use `--m`, `--n`, and `--k` to choose a single problem.
 
 From a checkout, `python examples/compile_tile.py` is a smaller example that
 compiles for Hopper offline.

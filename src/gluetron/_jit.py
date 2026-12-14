@@ -10,6 +10,7 @@ from triton.compiler.code_generator import ASTFunction, CodeGenerator, str_to_ty
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.experimental.gluon._runtime import GluonJITFunction
 from triton.language import constexpr, pointer_type
+from triton.runtime import driver
 from triton.runtime.cache import get_cache_manager
 from triton.runtime.jit import JITFunction
 
@@ -69,8 +70,8 @@ def _lower_donor(donor, stub, constants, backend, target, options, codegen_fns, 
 
 
 def _opaque_stubs(module, replacements, context):
-    # Inlining is already disabled. SCCP can still propagate a stub's constant
-    # result through the call, so hide the body before the host passes run.
+    # Preserve the call until linking. SCCP can still propagate a constant
+    # result through a noinline call, so hide the body from the host passes.
     text = str(module)
     functions = linker._functions(text)
     edits = []
@@ -92,7 +93,8 @@ def _opaque_stubs(module, replacements, context):
         else:
             lines.append(f"tt.return %opaque : {fn.result}")
         body = "{\n    " + "\n    ".join(lines) + "\n  }"
-        edits.append((fn.start, fn.end, fn.header + body))
+        header = fn.header.replace("noinline = false", "noinline = true")
+        edits.append((fn.start, fn.end, header + body))
     for start, end, replacement in sorted(edits, reverse=True):
         text = text[:start] + replacement + text[end:]
     return _parse_module(text, context)
@@ -110,6 +112,10 @@ class LinkedSource(ASTSource):
     def __init__(self, fn, signature, constexprs=None, attrs=None):
         super().__init__(fn, signature, constexprs, attrs)
         self.ext = "llir"
+
+    def hash(self):
+        # The plain fallback can compile the same Python function on the same target.
+        return super().hash() + "-gluetron-linked"
 
     def make_ir(self, target, options, codegen_fns, module_map, context):
         if target.backend != "cuda":
@@ -141,14 +147,34 @@ class LinkedSource(ASTSource):
 
 
 class LinkedKernel(JITFunction):
-    def __init__(self, fn, replacements, **options):
+    def __init__(self, fn, replacements, when, linked_options, **options):
         super().__init__(fn, **options)
         self.replacements = replacements
+        self.when = when
+        self.linked_options = dict(linked_options or {})
+        if self.linked_options.keys() & set(self.arg_names):
+            raise LinkError("linked_options takes Triton launch options, not kernel arguments")
+
+    def _uses_gluon(self, target):
+        return self.when is None or self.when(target)
+
+    def _source_for(self, target):
+        return LinkedSource if self._uses_gluon(target) else ASTSource
+
+    def _source_for_active_target(self, *args, **kwargs):
+        return self._source_for(driver.active.get_current_target())(*args, **kwargs)
 
     def create_binder(self):
         result = super().create_binder()
-        self.ASTSource = LinkedSource
+        # This factory is shared across devices, so it reads the active target
+        # at compilation instead of retaining the target that created the binder.
+        self.ASTSource = LinkedSource if self.when is None else self._source_for_active_target
         return result
+
+    def run(self, *args, **kwargs):
+        if self.linked_options and self._uses_gluon(driver.active.get_current_target()):
+            kwargs = {**self.linked_options, **kwargs}
+        return super().run(*args, **kwargs)
 
     @cached_property
     def _link_key(self):
@@ -161,17 +187,17 @@ class LinkedKernel(JITFunction):
         return super().cache_key + self._link_key
 
 
-def jit(*, replace, **options):
+def jit(*, replace, when=None, linked_options=None, **options):
     replacements = tuple(replace.items())
     if not replacements:
         raise LinkError("@gluetron.jit requires at least one Triton-to-Gluon replacement")
     for stub, donor in replacements:
-        if not isinstance(stub, JITFunction) or stub.is_gluon() or not stub.noinline:
-            raise LinkError("each replacement key must be a @triton.jit(noinline=True) function")
+        if not isinstance(stub, JITFunction) or stub.is_gluon():
+            raise LinkError("each replacement key must be a @triton.jit function")
         if not isinstance(donor, GluonJITFunction):
             raise LinkError("each replacement value must be a @gluon.jit function")
 
     def decorate(fn):
-        return LinkedKernel(fn, replacements, **options)
+        return LinkedKernel(fn, replacements, when, linked_options, **options)
 
     return decorate
