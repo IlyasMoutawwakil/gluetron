@@ -1,17 +1,13 @@
 """Run a Triton GEMM with a two-CTA, warp-specialized Gluon mainloop on B200."""
 
 import argparse
-from hashlib import sha256
 from pathlib import Path
 
 import torch
 import triton
 import triton.language as tl
-from triton._C.libtriton import ir, passes
-from triton.compiler.compiler import ASTSource, make_backend
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon._runtime import GluonASTSource
 from triton.experimental.gluon.language.nvidia.blackwell import (
     TensorMemoryLayout,
     allocate_tensor_memory,
@@ -21,34 +17,8 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     tcgen05_mma_barrier_count,
     tma,
 )
-from triton.runtime.cache import get_cache_manager
 
-from gluetron import link_ttgir
-
-
-@triton.jit(noinline=True)
-def loop_stub(A, B, pid_m, pid_n, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-    # Defines the ABI of the typed call. Gluetron replaces this function body.
-    rows = (pid_m * BM + tl.arange(0, BM)) % M
-    cols = (pid_n * BN + tl.arange(0, BN)) % N
-    kk = tl.arange(0, BK)
-    a = A + rows[:, None] * K + kk[None, :]
-    b = B + kk[:, None] + cols[None, :] * K
-    acc = tl.zeros((BM, BN), tl.float32)
-    for step in range(K // BK):
-        acc = tl.dot(tl.load(a + step * BK), tl.load(b + step * BK), acc)
-    return acc
-
-
-@triton.jit
-def biased_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-    # Ordinary Triton grid mapping, row/column masks, bias, and output store.
-    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-    acc = loop_stub(A, B, pid_m, pid_n, M, N, K, BM, BN, BK)
-    rows = pid_m * BM + tl.arange(0, BM)
-    cols = pid_n * BN + tl.arange(0, BN)
-    result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
-    tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
+import gluetron
 
 
 @gluon.jit
@@ -116,62 +86,21 @@ def gluon_loop_cluster(
     )
 
 
-@gluon.jit
-def loop_module_cluster(A, B, Out, M, N, K, BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, SLOTS: gl.constexpr):
-    output = gluon_loop_cluster(A, B, gl.program_id(0), gl.program_id(1), M, N, K, BM, BN, BK, SLOTS)
-    layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=((1, 0),))
-    rows = gl.arange(0, BM, layout=gl.SliceLayout(1, layout))
-    cols = gl.arange(0, BN, layout=gl.SliceLayout(0, layout))
-    gl.store(Out + rows[:, None] * BN + cols[None, :], gl.convert_layout(output, layout))
+@triton.jit(noinline=True)
+def loop_stub(A, B, pid_m, pid_n, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+    # Declares the tile returned by the Gluon mainloop.
+    return tl.full((BM, BN), 0, tl.float32)
 
 
-class LinkedGemm(ASTSource):
-    """Lower the two frontends and continue upstream compilation from linked TTGIR."""
-
-    def __init__(self, fn, signature, constexprs, attrs):
-        super().__init__(fn, signature, constexprs, attrs)
-        self.ext = "llir"
-
-    def hash(self):
-        key = super().hash() + loop_module_cluster.cache_key + Path(__file__).read_text()
-        return sha256(key.encode()).hexdigest()
-
-    def make_ir(self, target, options, codegen_fns, module_map, context):
-        backend = make_backend(target)
-        host = super().make_ir(target, options, codegen_fns, module_map, context)
-        host = backend.make_ttir(host, {}, options, target.arch)
-        host = backend.make_ttgir(host, {}, options, target.arch)
-        tiles = {axis: self.constants[(self.fn.arg_names.index(axis),)] for axis in ("BM", "BN", "BK")}
-        constants = {**tiles, "SLOTS": options.num_stages}
-        signature = {"A": "*bf16", "B": "*bf16", "Out": "*fp32", "M": "i32", "N": "i32", "K": "i32"}
-        signature.update(dict.fromkeys(constants, "constexpr"))
-        donor = GluonASTSource(loop_module_cluster, signature, constants, self.attrs)
-        donor = donor.make_ir(target, options, codegen_fns, module_map, context)
-        donor = backend.gluon_to_ttgir(donor, {}, options, target.arch)
-
-        combined = link_ttgir(str(host), str(donor), stub="loop_stub", function="gluon_loop_cluster")
-        cache = get_cache_manager(sha256(combined.encode()).hexdigest())
-        path = cache.put(combined, "linked_gemm.ttgir")
-        linked = ir.parse_mlir_module(path, context)
-        linked.context = context
-        pm = ir.pass_manager(context)
-        passes.gluon.add_inliner(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
-        pm.run(linked, "link_gemm_mainloop")
-        return linked
-
-
-def compile_gemm(bm, bn, bk, stages):
-    signature = {
-        "A": "*bf16", "B": "*bf16", "Bias": "*bf16", "C": "*bf16",
-        "M": "i32", "N": "i32", "K": "i32", "BM": "constexpr", "BN": "constexpr", "BK": "constexpr",
-    }
-    constants = {"BM": bm, "BN": bn, "BK": bk}
-    attrs = {(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]}
-    source = LinkedGemm(biased_gemm, signature, constants, attrs)
-    return triton.compile(source, options={"num_ctas": 2, "num_warps": 4, "num_stages": stages})
+@gluetron.jit(replace={loop_stub: gluon_loop_cluster})
+def biased_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+    # Ordinary Triton grid mapping, row/column masks, bias, and output store.
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    acc = loop_stub(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
+    tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
 
 
 def main():
@@ -198,15 +127,14 @@ def main():
 
     # Device-built TMA maps require temporary global storage at launch.
     triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device=device, dtype=torch.int8))
-    program = compile_gemm(bm, bn, bk, stages)
+    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
+    program = biased_gemm[grid](a, b, bias, out, m, n, k, bm, bn, bk, stages, num_ctas=2, num_warps=4)
     ptx = program.asm["ptx"]
     assert "tcgen05.mma.cta_group::2" in ptx
     assert "setmaxnreg" in ptx
     if args.dump_ptx:
         args.dump_ptx.write_text(ptx)
 
-    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn), 1)
-    program[grid](a, b, bias, out, m, n, k)
     reference = (a.float() @ b.float().T + bias.float()).to(dtype)
     torch.testing.assert_close(out, reference, rtol=0, atol=0)
     print(f"{torch.cuda.get_device_name()} | {m}×{n}×{k} BF16 GEMM + bias | bit-exact vs PyTorch")
