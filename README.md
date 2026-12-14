@@ -11,7 +11,13 @@ The caller then resumes compilation with upstream Triton.
 
 ## Try it
 
-Install the package from this checkout with `pip install '.[triton]'`.
+Install from GitHub with the upstream Triton wheel:
+
+```sh
+pip install 'gluetron[triton] @ git+https://github.com/IlyasMoutawwakil/gluetron.git'
+```
+
+From a checkout, use `pip install '.[triton]'`.
 `python examples/compile_tile.py` links a Gluon vector transform into a
 Triton kernel and compiles it for Hopper without requiring a GPU.
 
