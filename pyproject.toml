@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 
+[project.urls]
+Repository = "https://github.com/IlyasMoutawwakil/gluetron"
+
 [project.optional-dependencies]
 triton = ["triton>=3.9,<3.10"]
 

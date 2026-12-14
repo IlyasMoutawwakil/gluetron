@@ -168,7 +168,12 @@ def link_ttgir(host: str, donor: str, *, stub: str, function: str) -> str:
     """
     _, donor_attrs = _module_attributes(donor)
     host = _prepare_host(host, donor_attrs)
-    donor = _rename_aliases(donor, "gluetron_donor")
+    host_aliases = set(re.findall(r"^#([\w.]+) = ", host, re.M))
+    donor_aliases = re.findall(r"^#([\w.]+) = ", donor, re.M)
+    prefix = "gluetron_donor"
+    while any(f"{prefix}_{name}" in host_aliases for name in donor_aliases):
+        prefix += "_"
+    donor = _rename_aliases(donor, prefix)
     host_functions, donor_functions = _functions(host), _functions(donor)
     target_name = _find_symbol(host_functions, stub)
     donor_name = _find_symbol(donor_functions, function)
