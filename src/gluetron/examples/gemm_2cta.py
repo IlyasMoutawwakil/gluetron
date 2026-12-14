@@ -19,6 +19,9 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     tma,
 )
 
+from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+from triton.tools.tensor_descriptor import TensorDescriptor as TritonTensorDescriptor
+
 import gluetron
 
 
@@ -53,17 +56,11 @@ def _load_acc(acc, done):
 
 
 @gluon.jit
-def gluon_loop_cluster(
-    A, B, pid_m, pid_n, M, N, K,
-    BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, SLOTS: gl.constexpr,
-):
+def gluon_gemm(AD, BD, Bias, C, M, N, K, BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, SLOTS: gl.constexpr):
+    pid_m, pid_n = gl.program_id(0), gl.program_id(1)
     CGA: gl.constexpr = ((1, 0),)
-    a_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BM, BK], A.dtype.element_ty, cga_layout=CGA)
-    b_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BN, BK], B.dtype.element_ty, cga_layout=CGA)
-    ad = tma.make_tensor_descriptor(A, [M, K], [K, 1], [BM, BK], a_layout)
-    bd = tma.make_tensor_descriptor(B, [N, K], [K, 1], [BN, BK], b_layout)
-    a_slots = gl.allocate_shared_memory(ad.dtype, (SLOTS, BM, BK), ad.layout)
-    b_slots = gl.allocate_shared_memory(bd.dtype, (SLOTS, BN, BK), bd.layout)
+    a_slots = gl.allocate_shared_memory(AD.dtype, (SLOTS, BM, BK), AD.layout)
+    b_slots = gl.allocate_shared_memory(BD.dtype, (SLOTS, BN, BK), BD.layout)
     tmem: gl.constexpr = TensorMemoryLayout([BM // 2, BN], col_stride=1, cga_layout=CGA, two_ctas=True)
     acc = allocate_tensor_memory(gl.float32, (BM, BN), tmem)
     ready = mbarrier.allocate_mbarrier(batch=SLOTS, two_ctas=True)
@@ -76,21 +73,15 @@ def gluon_loop_cluster(
         mbarrier.init(ready.index(i), count=1)
         mbarrier.init(free.index(i), count=arrivals)
     mbarrier.init(done, count=arrivals)
-    return gl.warp_specialize(
+    acc = gl.warp_specialize(
         [
             (_load_acc, (acc, done)),
-            (_load, (ad, bd, a_slots, b_slots, ready, free, pid_m * BM, pid_n * BN, K, BK, SLOTS)),
+            (_load, (AD, BD, a_slots, b_slots, ready, free, pid_m * BM, pid_n * BN, K, BK, SLOTS)),
             (_multiply, (a_slots, b_slots, ready, free, acc, done, K, BK, SLOTS)),
         ],
         [1, 1],
         [24, 24],
     )
-
-
-@gluon.jit
-def gluon_gemm(A, B, Bias, C, M, N, K, BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, SLOTS: gl.constexpr):
-    pid_m, pid_n = gl.program_id(0), gl.program_id(1)
-    acc = gluon_loop_cluster(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
 
     # The standalone Gluon kernel spells out the epilogue layouts.
     layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=((1, 0),))
@@ -117,9 +108,17 @@ def triton_loop(A, B, pid_m, pid_n, M, N, K, BM: tl.constexpr, BN: tl.constexpr,
 
 
 @triton.jit
-def triton_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+def triton_gemm(A, B, AD, BD, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                SLOTS: tl.constexpr):
     pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-    acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    if AD is None:
+        acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    else:
+        acc = tl.zeros((BM, BN), tl.float32)
+        for step in tl.range(K // BK, num_stages=SLOTS):
+            a = AD.load([pid_m * BM, step * BK])
+            b = BD.load([pid_n * BN, step * BK])
+            acc = tl.dot(a, b.T, acc)
     rows = pid_m * BM + tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
     result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
@@ -130,16 +129,45 @@ def supports_two_cta(target):
     return target.backend == "cuda" and target.arch == 100
 
 
-@gluetron.jit(
-    when=supports_two_cta,
-    linked_options={"num_ctas": 2},
-)
-def gluetron_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
+@gluetron.jit
+def gluetron_gemm(A, B, AD, BD, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                  SLOTS: tl.constexpr):
     pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-    with gluetron.gluon():
-        acc = gluon_loop_cluster(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    with gluetron.gluon(when=supports_two_cta, linked_options={"num_ctas": 2}):
+        CGA: gl.constexpr = ((1, 0),)
+        a_slots = gl.allocate_shared_memory(AD.dtype, (SLOTS, BM, BK), AD.layout)
+        b_slots = gl.allocate_shared_memory(BD.dtype, (SLOTS, BN, BK), BD.layout)
+        tmem: gl.constexpr = TensorMemoryLayout([BM // 2, BN], col_stride=1, cga_layout=CGA, two_ctas=True)
+        acc = allocate_tensor_memory(gl.float32, (BM, BN), tmem)
+        ready = mbarrier.allocate_mbarrier(batch=SLOTS, two_ctas=True)
+        free = mbarrier.allocate_mbarrier(batch=SLOTS)
+        done = mbarrier.allocate_mbarrier()
+        arrivals: gl.constexpr = tcgen05_mma_barrier_count(
+            [a_slots.index(0), b_slots.index(0)], multicast=True, two_ctas=True
+        )
+        for i in gl.static_range(SLOTS):
+            mbarrier.init(ready.index(i), count=1)
+            mbarrier.init(free.index(i), count=arrivals)
+        mbarrier.init(done, count=arrivals)
+        acc = gl.warp_specialize(
+            [
+                (_load_acc, (acc, done)),
+                (_load, (AD, BD, a_slots, b_slots, ready, free, pid_m * BM, pid_n * BN, K, BK, SLOTS)),
+                (_multiply, (a_slots, b_slots, ready, free, acc, done, K, BK, SLOTS)),
+            ],
+            [1, 1],
+            [24, 24],
+        )
     with gluetron.fallback():
-        acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+        rows = pid_m * BM + tl.arange(0, BM)
+        cols = pid_n * BN + tl.arange(0, BN)
+        kk = tl.arange(0, BK)
+        acc = tl.zeros((BM, BN), tl.float32)
+        for step in tl.range(K // BK, num_stages=SLOTS):
+            k = step * BK + kk
+            a = tl.load(A + rows[:, None] * K + k[None, :], rows[:, None] < M, other=0)
+            b = tl.load(B + cols[None, :] * K + k[:, None], cols[None, :] < N, other=0)
+            acc = tl.dot(a, b, acc)
     rows = pid_m * BM + tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
     result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
@@ -183,26 +211,38 @@ def run_case(m, n, k, use_two_cta, bench, dump_ptx):
     bias = torch.randint(-8, 9, (n,), device="cuda").to(dtype) / 16
     reference = (a.float() @ b.float().T + bias.float()).to(dtype)
 
-    implementations = [("Triton", triton_gemm, {})]
+    ta = tb = ad = bd = None
     if use_two_cta:
-        implementations.append(("Gluon", gluon_gemm, {"num_ctas": 2}))
-    implementations.append(("Gluetron" if use_two_cta else "Gluetron (Triton fallback)", gluetron_gemm, {}))
+        ta = TritonTensorDescriptor.from_tensor(a, [bm, bk])
+        tb = TritonTensorDescriptor.from_tensor(b, [bn, bk])
+        a_layout = gl.NVMMASharedLayout.get_default_for([bm, bk], gl.bfloat16, cga_layout=((1, 0),))
+        b_layout = gl.NVMMASharedLayout.get_default_for([bn, bk], gl.bfloat16, cga_layout=((1, 0),))
+        ad = TensorDescriptor.from_tensor(a, [bm, bk], a_layout)
+        bd = TensorDescriptor.from_tensor(b, [bn, bk], b_layout)
+    implementations = [("Triton", triton_gemm, (a, b, ta, tb), {})]
+    if use_two_cta:
+        implementations.append(("Gluon", gluon_gemm, (ad, bd), {"num_ctas": 2}))
+    implementations.append(("Gluetron", gluetron_gemm, (a, b, ad, bd), {}))
 
     launches = {}
     print(f"\n{torch.cuda.get_device_name()} | {m}×{n}×{k} BF16 GEMM + bias", flush=True)
     grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
-    for name, kernel, options in implementations:
+    for name, kernel, operands, options in implementations:
         out = torch.full_like(reference, float("nan"))
 
-        def launch(kernel=kernel, out=out, options=options):
-            return kernel[grid](a, b, bias, out, m, n, k, bm, bn, bk, stages, num_warps=4, **options)
+        def launch(kernel=kernel, operands=operands, out=out, options=options):
+            return kernel[grid](*operands, bias, out, m, n, k, bm, bn, bk, stages, num_warps=4, **options)
 
         program = launch()
         torch.testing.assert_close(out, reference, rtol=0, atol=0, msg=lambda details: f"{name} differs from PyTorch. {details}")
         ptx = program.asm["ptx"]
+        if use_two_cta:
+            assert "cp.async.bulk.tensor" in ptx
+            assert "tensormap.replace" not in ptx
         if use_two_cta and name in ("Gluon", "Gluetron"):
             assert "tcgen05.mma.cta_group::2" in ptx
             assert "setmaxnreg" in ptx
+            assert program.metadata.global_scratch_size == 0
         if not use_two_cta and name.startswith("Gluetron"):
             assert program.metadata.num_ctas == 1
         if dump_ptx and name.startswith("Gluetron"):
@@ -238,9 +278,6 @@ def main():
     torch.manual_seed(0)
     torch.backends.cuda.matmul.allow_tf32 = False
     use_two_cta = supports_two_cta(triton.runtime.driver.active.get_current_target())
-    if use_two_cta:
-        # Device-built TMA maps require temporary global storage at launch.
-        triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8))
     for m in sizes:
         run_case(m, n, k, use_two_cta, args.bench, args.dump_ptx)
 

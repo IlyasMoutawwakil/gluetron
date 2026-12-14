@@ -146,9 +146,16 @@ def _prepare_host(host, donor_attrs):
     return host
 
 
-def _convert(lines, label, value, source, target):
+def _convert(lines, label, value, source, target, aliases):
     if source == target:
         return value
+    if source.startswith("!tt.tensordesc<") and target.startswith("!tt.tensordesc<"):
+        def expand(ty):
+            return _ALIAS.sub(lambda match: aliases.get(match[1], match[0]), ty)
+
+        if expand(source) == expand(target):
+            return value
+        raise LinkError(f"incompatible tensor descriptors {expand(source)} and {expand(target)}")
     if source.startswith("tensor<") and target.startswith("tensor<"):
         source_shape = next(_split(source[7:-1]))
         target_shape = next(_split(target[7:-1]))
@@ -194,9 +201,10 @@ def link_ttgir(host: str, donor: str, *, stub: str, function: str) -> str:
     def rewrite_symbol(match):
         return f"@{symbols[match[1]]}" if match[1] in symbols else match[0]
 
+    aliases = dict(re.findall(r"^#([\w.]+) = (.+)$", host + "\n" + donor, re.M))
     lines = []
     args = [
-        _convert(lines, f"gluetron_arg_{i}", arg, host_type, donor_type)
+        _convert(lines, f"gluetron_arg_{i}", arg, host_type, donor_type, aliases)
         for i, ((arg, host_type), (_, donor_type)) in enumerate(zip(target.parameters, source.parameters))
     ]
     types = ", ".join(ty for _, ty in source.parameters)
@@ -207,7 +215,7 @@ def link_ttgir(host: str, donor: str, *, stub: str, function: str) -> str:
         raise LinkError("void and value-returning functions cannot be linked")
     else:
         lines.append(f"    %gluetron_return = {call}")
-        value = _convert(lines, "gluetron_result", "%gluetron_return", source.result, target.result)
+        value = _convert(lines, "gluetron_result", "%gluetron_return", source.result, target.result, aliases)
         lines.append(f"    tt.return {value} : {target.result}")
     clean_header = re.sub(r"\s+attributes \{noinline = true\}", "", target.header)
     replacement = clean_header.rstrip() + " {\n" + "\n".join(lines) + "\n  }"

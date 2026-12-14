@@ -61,7 +61,7 @@ def _make_function(name, args, body):
     return function
 
 
-def outline(fn, *, needs_fallback):
+def outline(fn, *, when, linked_options):
     scope = dict(fn.__globals__) | inspect.getclosurevars(fn).nonlocals
     source = textwrap.dedent(inspect.getsource(fn))
     kernel = ast.parse(source).body[0]
@@ -92,8 +92,14 @@ def outline(fn, *, needs_fallback):
         raise LinkError(f"the Triton fallback must define {output!r}")
 
     annotations = {keyword.arg: keyword.value for keyword in keywords}
+    options = {"when": when, "linked_options": linked_options}
+    for name in options.keys() & annotations.keys():
+        if options[name] is not None:
+            raise LinkError(f"{name} can be set on the Gluon block or the decorator once")
+        expression = ast.Expression(annotations.pop(name))
+        options[name] = eval(compile(expression, fn.__code__.co_filename, "eval"), scope)
     if portable is None:
-        if needs_fallback:
+        if options["when"] is not None:
             raise LinkError("a device predicate requires an adjacent 'with gluetron.fallback()' block")
         if annotations.keys() != {"shape", "dtype"}:
             raise LinkError("provide 'shape' and 'dtype' for a Gluon block without a Triton fallback")
@@ -130,4 +136,4 @@ def outline(fn, *, needs_fallback):
     scope[donor_name] = GluonJITFunction(scope[donor_name])
     host = scope[kernel.name]
     host.__qualname__ = fn.__qualname__
-    return host, ((scope[stub_name], scope[donor_name]),)
+    return host, ((scope[stub_name], scope[donor_name]),), options["when"], options["linked_options"]

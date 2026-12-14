@@ -5,8 +5,8 @@ from .linker import LinkError, link_ttgir
 __all__ = ["LinkError", "fallback", "gluon", "jit", "link_ttgir"]
 
 
-def gluon(*, shape=None, dtype=None):
-    """Mark a lexical Gluon block inside a Gluetron kernel."""
+def gluon(*, when=None, linked_options=None, shape=None, dtype=None):
+    """Mark a lexical Gluon block with optional target predicate and launch defaults."""
     raise LinkError("gluetron.gluon() is only valid inside a Gluetron kernel")
 
 
@@ -22,14 +22,14 @@ def jit(fn=None, *, replace=None, when=None, linked_options=None, **options):
     The Triton function defines the call's runtime arguments and return type. Donor
     constexprs use the same names as constexprs on the outer Triton kernel.
     Launch the decorated kernel with `kernel[grid](...)` as usual.
-    An optional `when(target)` predicate selects the Gluon replacements per
-    GPU architecture. On other targets the original Triton bodies run.
-    `linked_options` supplies launch defaults only for the linked variant.
+    For a replacement map, `when(target)` selects Gluon per GPU architecture
+    and `linked_options` supplies launch defaults for the linked variant.
     Explicit launch keyword arguments still take precedence.
 
     Instead of a replacement map, write one top-level `with gluetron.gluon()`
     block and an adjacent `with gluetron.fallback()` Triton block. Both
-    assign the same output tile. A block with no fallback needs `shape`
+    assign the same output tile. Put `when` and `linked_options` on the
+    Gluon block to select it for the current target. A block with no fallback needs `shape`
     and `dtype` keyword annotations and is always linked.
     """
     from ._jit import jit as decorate

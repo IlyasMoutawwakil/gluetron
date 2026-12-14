@@ -63,10 +63,10 @@ def test_device_selector_uses_the_right_loop(arch, instruction):
     assert instruction in kernel.asm["ptx"]
 
 
-@gluetron.jit(when=lambda target: target.backend == "cuda" and target.arch == 90)
+@gluetron.jit
 def lexical_kernel(X, Y, BLOCK: tl.constexpr):
     base = tl.program_id(0) * BLOCK
-    with gluetron.gluon():
+    with gluetron.gluon(when=lambda target: target.backend == "cuda" and target.arch == 90):
         layout: gl.constexpr = gl.BlockedLayout([2], [32], [4], [0])
         indices = gl.arange(0, BLOCK, layout=layout)
         tile = gl.load(X + base + indices) * 3.0
@@ -104,3 +104,51 @@ def test_lexical_gluon_block(kernel, arch, instruction):
     assert "ld.global" in binary.asm["ptx"]
     assert instruction in binary.asm["ptx"]
     assert "st.global" in binary.asm["ptx"]
+
+
+def test_inline_gemm_preserves_host_descriptor_abi():
+    pytest.importorskip("torch")
+    from triton.backends.compiler import GPUTarget
+
+    from gluetron._jit import _compile_linked
+    from gluetron.examples.gemm_2cta import gluetron_gemm
+
+    def descriptor(rows):
+        layout = gl.NVMMASharedLayout.get_default_for([rows, 64], gl.bfloat16, cga_layout=((1, 0),))
+        return f"tensordesc<bf16[{rows},64],{layout!r}>"
+
+    signature = {
+        "A": "*bf16", "B": "*bf16", "AD": descriptor(256), "BD": descriptor(128),
+        "Bias": "*bf16", "C": "*bf16", "M": "i32", "N": "i32", "K": "i32",
+        "BM": "constexpr", "BN": "constexpr", "BK": "constexpr", "SLOTS": "constexpr",
+    }
+    target = GPUTarget("cuda", 100, 32)
+    source = gluetron_gemm._source_for(target)(
+        gluetron_gemm, signature, {"BM": 256, "BN": 128, "BK": 64, "SLOTS": 3},
+    )
+    kernel = _compile_linked(source, target=target, options={"num_ctas": 2, "num_warps": 4})
+    assert "tcgen05.mma.cta_group::2" in kernel.asm["ptx"]
+    assert "cp.async.bulk.tensor" in kernel.asm["ptx"]
+    assert "tensormap.replace" not in kernel.asm["ptx"]
+    assert kernel.metadata.global_scratch_size == 0
+    assert [desc["block_size"] for desc in kernel.metadata.tensordesc_meta] == [[128, 64], [64, 64]]
+
+
+def test_inline_gemm_falls_back_without_descriptors():
+    pytest.importorskip("torch")
+    from triton.backends.compiler import GPUTarget
+
+    from gluetron.examples.gemm_2cta import gluetron_gemm
+
+    signature = {
+        "A": "*bf16", "B": "*bf16", "AD": "constexpr", "BD": "constexpr", "Bias": "*bf16", "C": "*bf16",
+        "M": "i32", "N": "i32", "K": "i32", "BM": "constexpr", "BN": "constexpr",
+        "BK": "constexpr", "SLOTS": "constexpr",
+    }
+    target = GPUTarget("cuda", 80, 32)
+    source = gluetron_gemm._source_for(target)(
+        gluetron_gemm, signature, {"AD": None, "BD": None, "BM": 64, "BN": 64, "BK": 64, "SLOTS": 3},
+    )
+    kernel = triton.compile(source, target=target, options={"num_warps": 4})
+    assert "mma.sync" in kernel.asm["ptx"]
+    assert kernel.metadata.num_ctas == 1
