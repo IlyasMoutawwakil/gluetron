@@ -26,8 +26,9 @@ These three kernels compute BF16 `A @ B.T + bias`.
 - `gluetron_gemm` uses the same Gluon mainloop with a Triton epilogue on B200.
   On other NVIDIA GPUs with BF16 support, the same launch uses the Triton loop.
 
-`@gluetron.jit` takes a replacement map, a predicate on the active target,
-and launch defaults for the linked variant.
+The `with gluetron.gluon():` block computes the accumulator. The adjacent
+`with gluetron.fallback():` block assigns the same accumulator in Triton
+on the other targets. The Triton epilogue sees one tile either way.
 
 ```python
 import torch
@@ -157,18 +158,28 @@ def supports_two_cta(target):
 
 
 @gluetron.jit(
-    replace={triton_loop: gluon_loop_cluster},
     when=supports_two_cta,
     linked_options={"num_ctas": 2},
 )
 def gluetron_gemm(A, B, Bias, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SLOTS: tl.constexpr):
     pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-    acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    with gluetron.gluon():
+        acc = gluon_loop_cluster(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
+    with gluetron.fallback():
+        acc = triton_loop(A, B, pid_m, pid_n, M, N, K, BM, BN, BK, SLOTS)
     rows = pid_m * BM + tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
     result = acc + tl.load(Bias + cols, cols < N, other=0)[None, :]
     tl.store(C + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))
 ```
+
+`with gluetron.gluon():` currently supports one top-level block with scalar,
+pointer, and outer-kernel constexpr inputs and one output tile. The fallback
+specifies the tile's shape and dtype. For a kernel that always uses Gluon,
+omit the fallback and declare the tile with
+`with gluetron.gluon(shape=(BLOCK,), dtype=tl.float32):`.
+Layout-agnostic arithmetic helpers decorated with `@triton.jit` can be
+called inside the block.
 
 ### TTGIR API
 

@@ -187,9 +187,9 @@ class LinkedKernel(JITFunction):
         return super().cache_key + self._link_key
 
 
-def jit(*, replace, when=None, linked_options=None, **options):
-    replacements = tuple(replace.items())
-    if not replacements:
+def jit(fn=None, *, replace=None, when=None, linked_options=None, **options):
+    replacements = tuple(replace.items()) if replace is not None else ()
+    if replace is not None and not replacements:
         raise LinkError("@gluetron.jit requires at least one Triton-to-Gluon replacement")
     for stub, donor in replacements:
         if not isinstance(stub, JITFunction) or stub.is_gluon():
@@ -198,6 +198,11 @@ def jit(*, replace, when=None, linked_options=None, **options):
             raise LinkError("each replacement value must be a @gluon.jit function")
 
     def decorate(fn):
-        return LinkedKernel(fn, replacements, when, linked_options, **options)
+        host, links = fn, replacements
+        if replace is None:
+            from ._region import outline
 
-    return decorate
+            host, links = outline(fn, needs_fallback=when is not None)
+        return LinkedKernel(host, links, when, linked_options, **options)
+
+    return decorate if fn is None else decorate(fn)
